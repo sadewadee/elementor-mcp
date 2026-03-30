@@ -1,0 +1,13 @@
+sites:
+  finlease:
+    url: https://finlease.com.au
+    username: mcp-agent
+
+  rejuvaus:
+    url: https://au.rejuvaus.com
+    username: mcp-agent
+
+settings:
+  timeout: 30000
+  max_retries: 3
+  backup_before_write: true
