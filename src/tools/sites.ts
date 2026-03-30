@@ -20,6 +20,7 @@ export function createClient(config: AppConfig, siteKey: string): WPClient {
     username: site.username,
     appPassword: site.appPassword,
     timeout: config.settings.timeout,
+    maxRetries: config.settings.max_retries,
   });
 }
 

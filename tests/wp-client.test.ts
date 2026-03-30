@@ -137,3 +137,81 @@ describe('WPClient', () => {
     expect(result).toBe(false);
   });
 });
+
+describe('WPClient retry logic', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('should retry on 5xx errors up to maxRetries', async () => {
+    const retryClient = new WPClient({
+      url: 'https://example.com',
+      username: 'admin',
+      appPassword: 'pw',
+      timeout: 5000,
+      maxRetries: 2,
+    });
+
+    mockFetch
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({ message: 'Server error' }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 500,
+        json: async () => ({ message: 'Server error' }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true }),
+      });
+
+    const result = await retryClient.get('/wp-json/test');
+    expect(result).toEqual({ success: true });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+  }, 15000);
+
+  it('should not retry on 401 errors', async () => {
+    const retryClient = new WPClient({
+      url: 'https://example.com',
+      username: 'admin',
+      appPassword: 'pw',
+      timeout: 5000,
+      maxRetries: 2,
+    });
+
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: async () => ({ message: 'Unauthorized' }),
+    });
+
+    await expect(retryClient.get('/wp-json/test')).rejects.toThrow('Authentication failed');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('should retry on network errors', async () => {
+    const retryClient = new WPClient({
+      url: 'https://example.com',
+      username: 'admin',
+      appPassword: 'pw',
+      timeout: 5000,
+      maxRetries: 1,
+    });
+
+    mockFetch
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ recovered: true }),
+      });
+
+    const result = await retryClient.get('/wp-json/test');
+    expect(result).toEqual({ recovered: true });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  }, 10000);
+});

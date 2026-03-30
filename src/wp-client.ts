@@ -3,21 +3,39 @@ export interface WPClientConfig {
   username: string;
   appPassword: string;
   timeout?: number;
+  maxRetries?: number;
 }
+
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+export interface Logger {
+  log(level: LogLevel, message: string, meta?: Record<string, unknown>): void;
+}
+
+const defaultLogger: Logger = {
+  log(level, message, meta) {
+    const timestamp = new Date().toISOString();
+    const metaStr = meta ? ` ${JSON.stringify(meta)}` : '';
+    console.error(`[${timestamp}] [${level.toUpperCase()}] ${message}${metaStr}`);
+  },
+};
 
 export class WPClient {
   private baseUrl: string;
   private authHeader: string;
   private timeout: number;
+  private maxRetries: number;
   private siteName: string;
+  private logger: Logger;
 
-  constructor(config: WPClientConfig) {
-    // Remove trailing slash from URL
+  constructor(config: WPClientConfig, logger?: Logger) {
     this.baseUrl = config.url.replace(/\/+$/, '');
     this.siteName = new URL(this.baseUrl).hostname;
     this.authHeader =
       'Basic ' + Buffer.from(`${config.username}:${config.appPassword}`).toString('base64');
     this.timeout = config.timeout ?? 30000;
+    this.maxRetries = config.maxRetries ?? 0;
+    this.logger = logger ?? defaultLogger;
   }
 
   async get<T>(endpoint: string, params?: Record<string, unknown>): Promise<T> {
@@ -32,12 +50,12 @@ export class WPClient {
       const qs = searchParams.toString();
       if (qs) url += `?${qs}`;
     }
-    return this.request<T>(url, { method: 'GET' });
+    return this.requestWithRetry<T>(url, { method: 'GET' });
   }
 
   async post<T>(endpoint: string, body: unknown): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
-    return this.request<T>(url, {
+    return this.requestWithRetry<T>(url, {
       method: 'POST',
       body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json' },
@@ -46,7 +64,7 @@ export class WPClient {
 
   async put<T>(endpoint: string, body: unknown): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
-    return this.request<T>(url, {
+    return this.requestWithRetry<T>(url, {
       method: 'PUT',
       body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json' },
@@ -55,7 +73,7 @@ export class WPClient {
 
   async delete<T>(endpoint: string): Promise<T> {
     const url = `${this.baseUrl}${endpoint}`;
-    return this.request<T>(url, { method: 'DELETE' });
+    return this.requestWithRetry<T>(url, { method: 'DELETE' });
   }
 
   async ping(): Promise<boolean> {
@@ -65,6 +83,48 @@ export class WPClient {
     } catch {
       return false;
     }
+  }
+
+  private async requestWithRetry<T>(url: string, init: RequestInit): Promise<T> {
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      try {
+        if (attempt > 0) {
+          // Exponential backoff: 1s, 2s, 4s...
+          const delay = Math.min(1000 * Math.pow(2, attempt - 1), 10000);
+          this.logger.log('info', `Retry ${attempt}/${this.maxRetries} for ${this.siteName}`, {
+            url: url.replace(/\?.*$/, ''), // strip query params from log
+            delay_ms: delay,
+          });
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+        return await this.request<T>(url, init);
+      } catch (error) {
+        lastError = error as Error;
+        const isRetryable = this.isRetryableError(error as Error);
+
+        if (!isRetryable || attempt >= this.maxRetries) {
+          throw error;
+        }
+
+        this.logger.log('warn', `Request failed (attempt ${attempt + 1}), will retry`, {
+          site: this.siteName,
+          error: (error as Error).message,
+        });
+      }
+    }
+
+    throw lastError;
+  }
+
+  private isRetryableError(error: Error): boolean {
+    if (error instanceof WPClientError) {
+      // Retry only on network errors (0) and server errors (5xx)
+      return error.statusCode === 0 || error.statusCode >= 500;
+    }
+    // Retry on network/timeout errors
+    return true;
   }
 
   private async request<T>(url: string, init: RequestInit): Promise<T> {
