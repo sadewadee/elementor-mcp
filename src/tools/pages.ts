@@ -112,3 +112,60 @@ export async function handlePagesCreate(
     url: page.link,
   };
 }
+
+export async function handlePagesClone(
+  config: AppConfig,
+  sourceSite: string,
+  sourcePageId: number,
+  targetSite: string,
+  newTitle?: string
+): Promise<{ new_page_id: number; url: string; media_transferred: number }> {
+  // Get page from source
+  const sourcePage = await handlePagesGet(config, sourceSite, sourcePageId);
+
+  if (!sourcePage.elementor_data) {
+    throw new Error(`Page ${sourcePageId} has no Elementor data to clone.`);
+  }
+
+  // Create page on target
+  const result = await handlePagesCreate(
+    config,
+    targetSite,
+    newTitle ?? sourcePage.title,
+    sourcePage.elementor_data,
+    sourcePage.status
+  );
+
+  return {
+    new_page_id: result.page_id,
+    url: result.url,
+    media_transferred: 0, // TODO: media transfer in future iteration
+  };
+}
+
+export async function handleBackupList(
+  config: AppConfig,
+  site: string,
+  pageId: number
+): Promise<Array<{ backup_id: string; page_id: number; timestamp: string }>> {
+  const siteKey = resolveSiteKey(config, site);
+  const client = createClient(config, siteKey);
+
+  return client.get<Array<{ backup_id: string; page_id: number; timestamp: string }>>(
+    `/wp-json/mcp-bridge/v1/backup/list/${pageId}`
+  );
+}
+
+export async function handleBackupRestore(
+  config: AppConfig,
+  site: string,
+  backupId: string
+): Promise<{ success: boolean; restored: string; page_id: number }> {
+  const siteKey = resolveSiteKey(config, site);
+  const client = createClient(config, siteKey);
+
+  return client.post<{ success: boolean; restored: string; page_id: number }>(
+    `/wp-json/mcp-bridge/v1/backup/restore/${backupId}`,
+    {}
+  );
+}
