@@ -386,6 +386,101 @@ add_action('rest_api_init', function () {
         },
         'permission_callback' => 'mcp_bridge_permission_check',
     ]);
+
+    // GET /widget-schemas
+    register_rest_route($namespace, '/widget-schemas', [
+        'methods'             => 'GET',
+        'callback'            => function ($request) {
+            if (!class_exists('\Elementor\Plugin') || !isset(\Elementor\Plugin::$instance->widgets_manager)) {
+                return new WP_Error('no_elementor', 'Elementor not available.', ['status' => 503]);
+            }
+
+            $widget_type = $request->get_param('widget');
+            $widgets_manager = \Elementor\Plugin::$instance->widgets_manager;
+            $result = [];
+
+            if ($widget_type) {
+                // Single widget schema
+                $widget = $widgets_manager->get_widget_types($widget_type);
+                if (!$widget) {
+                    return new WP_Error('not_found', "Widget '$widget_type' not found.", ['status' => 404]);
+                }
+                $result = mcp_bridge_extract_widget_schema($widget);
+            } else {
+                // All widgets - return summary with setting keys
+                $types = $widgets_manager->get_widget_types();
+                foreach ($types as $name => $widget) {
+                    $controls = $widget->get_controls();
+                    $setting_keys = [];
+                    foreach ($controls as $key => $control) {
+                        if (strpos($key, '_') === 0 && strpos($key, '__') === false) continue; // skip internal
+                        $setting_keys[] = $key;
+                    }
+                    $result[$name] = [
+                        'title' => $widget->get_title(),
+                        'icon' => $widget->get_icon(),
+                        'categories' => $widget->get_categories(),
+                        'settings_count' => count($setting_keys),
+                        'key_settings' => array_slice($setting_keys, 0, 20), // top 20 for summary
+                    ];
+                }
+            }
+
+            return rest_ensure_response($result);
+        },
+        'permission_callback' => 'mcp_bridge_permission_check',
+    ]);
+
+    // GET /elementor/page/(?P<id>\d+)/debug
+    register_rest_route($namespace, '/elementor/page/(?P<id>\\d+)/debug', [
+        'methods'             => 'GET',
+        'callback'            => function ($request) {
+            $page_id = (int) $request->get_param('id');
+            $page = get_post($page_id);
+
+            if (!$page || !in_array($page->post_type, ['page', 'post', 'elementor_library'], true)) {
+                return new WP_Error('invalid_page', 'Page not found.', ['status' => 404]);
+            }
+
+            $raw_data = get_post_meta($page_id, '_elementor_data', true);
+            if (empty($raw_data)) {
+                return rest_ensure_response(['debug' => null, 'message' => 'No Elementor data found']);
+            }
+
+            $data = json_decode($raw_data, true);
+            if (json_last_error() !== JSON_ERROR_NONE) {
+                return new WP_Error('parse_error', 'Failed to parse Elementor data: ' . json_last_error_msg(), ['status' => 500]);
+            }
+
+            $registered = [];
+            if (class_exists('\Elementor\Plugin') && isset(\Elementor\Plugin::$instance->widgets_manager)) {
+                $registered = array_keys(\Elementor\Plugin::$instance->widgets_manager->get_widget_types());
+            }
+
+            $stats = ['total_elements' => 0, 'containers' => 0, 'widgets' => 0, 'max_depth' => 0, 'widget_types' => []];
+            $annotated = mcp_bridge_annotate_elements($data, $registered, $stats, 0);
+
+            return rest_ensure_response([
+                'page_id' => $page_id,
+                'title' => $page->post_title,
+                'stats' => $stats,
+                'annotated_tree' => $annotated,
+                'raw_meta' => [
+                    '_elementor_edit_mode' => get_post_meta($page_id, '_elementor_edit_mode', true),
+                    '_elementor_version' => get_post_meta($page_id, '_elementor_version', true),
+                    '_elementor_template_type' => get_post_meta($page_id, '_elementor_template_type', true),
+                ],
+            ]);
+        },
+        'permission_callback' => 'mcp_bridge_permission_check',
+        'args' => [
+            'id' => [
+                'validate_callback' => function ($param) {
+                    return is_numeric($param) && (int) $param > 0;
+                },
+            ],
+        ],
+    ]);
 });
 
 // ===== Audit Helper Functions =====
@@ -435,6 +530,100 @@ function mcp_bridge_find_missing_media($elements) {
         }
     }
     return $missing;
+}
+
+/**
+ * Extract detailed schema from an Elementor widget.
+ */
+function mcp_bridge_extract_widget_schema($widget) {
+    $controls = $widget->get_controls();
+    $schema = [
+        'name' => $widget->get_name(),
+        'title' => $widget->get_title(),
+        'icon' => $widget->get_icon(),
+        'categories' => $widget->get_categories(),
+        'controls' => [],
+    ];
+
+    foreach ($controls as $key => $control) {
+        $info = [
+            'type' => $control['type'] ?? 'unknown',
+            'label' => $control['label'] ?? '',
+        ];
+
+        if (isset($control['default'])) {
+            $info['default'] = $control['default'];
+        }
+        if (isset($control['options'])) {
+            $info['options'] = $control['options'];
+        }
+        if (isset($control['selector'])) {
+            $info['selector'] = $control['selector'];
+        }
+        if (isset($control['condition'])) {
+            $info['condition'] = $control['condition'];
+        }
+
+        $schema['controls'][$key] = $info;
+    }
+
+    return $schema;
+}
+
+/**
+ * Annotate Elementor elements with debug info.
+ */
+function mcp_bridge_annotate_elements($elements, $registered, &$stats, $depth) {
+    $result = [];
+    $stats['max_depth'] = max($stats['max_depth'], $depth);
+
+    foreach ($elements as $element) {
+        $stats['total_elements']++;
+        $el_type = $element['elType'] ?? 'unknown';
+        $widget_type = $element['widgetType'] ?? null;
+
+        $annotation = [
+            'id' => $element['id'] ?? 'no-id',
+            'elType' => $el_type,
+            'depth' => $depth,
+        ];
+
+        if ($el_type === 'container') {
+            $stats['containers']++;
+            $annotation['layout'] = [
+                'content_width' => $element['settings']['content_width'] ?? 'default',
+                'flex_direction' => $element['settings']['flex_direction'] ?? 'default',
+                'flex_wrap' => $element['settings']['flex_wrap'] ?? 'default',
+            ];
+        }
+
+        if ($el_type === 'widget' && $widget_type) {
+            $stats['widgets']++;
+            $stats['widget_types'][$widget_type] = ($stats['widget_types'][$widget_type] ?? 0) + 1;
+            $annotation['widgetType'] = $widget_type;
+            $annotation['is_registered'] = in_array($widget_type, $registered, true);
+
+            // Summarize key settings (non-default, non-empty)
+            $key_settings = [];
+            $settings = $element['settings'] ?? [];
+            foreach ($settings as $key => $value) {
+                if ($value === '' || $value === null || $value === [] || $value === false) continue;
+                if (strpos($key, '__') === 0) continue; // skip internal
+                $key_settings[$key] = is_array($value) ? '(object)' : (is_string($value) && strlen($value) > 80 ? substr($value, 0, 80) . '...' : $value);
+            }
+            $annotation['settings_summary'] = $key_settings;
+        }
+
+        if (!empty($element['elements'])) {
+            $annotation['children'] = mcp_bridge_annotate_elements($element['elements'], $registered, $stats, $depth + 1);
+        } else {
+            $annotation['children'] = [];
+        }
+
+        $result[] = $annotation;
+    }
+
+    return $result;
 }
 
 /**

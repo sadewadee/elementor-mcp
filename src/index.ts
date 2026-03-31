@@ -4,7 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { loadConfig } from './config.js';
-import { handleSitesList, handleSitesCapabilities } from './tools/sites.js';
+import { handleSitesList, handleSitesCapabilities, resolveSiteKey, createClient } from './tools/sites.js';
 import {
   handlePagesList, handlePagesGet, handlePagesUpdate, handlePagesCreate,
   handlePagesClone, handleBackupList, handleBackupRestore
@@ -13,7 +13,7 @@ import { handleTemplatesList, handleTemplatesGet, handleTemplatesImport, handleT
 import { handleMediaList, handleMediaUpload, handleMediaDelete } from './tools/media.js';
 import { handleAuditRun, getAvailableChecks } from './tools/audit.js';
 import { handleSettingsGet, handleSettingsUpdate } from './tools/settings.js';
-import { handleStitchTranslate, handleStitchPreflight, handleStitchInject } from './tools/stitch.js';
+import { handleStitchTranslate, handleStitchPreflight, handleStitchInject, type StitchResult } from './tools/stitch.js';
 import type { AppConfig } from './types.js';
 
 function toolResponse(data: unknown) {
@@ -329,6 +329,71 @@ function createServer(config: AppConfig): McpServer {
     async ({ site, elementor_data, title, status }) => {
       try { return toolResponse(await handleStitchInject(config, site ?? '', elementor_data, title, status)); }
       catch (e) { return toolError(e); }
+    }
+  );
+
+  // ===== Debug & Introspection Tools =====
+
+  server.tool(
+    'elementor_inspect',
+    'Inspect a page\'s Elementor structure with annotated debug info (element hierarchy, widget types, settings summary)',
+    { site: siteParam(), page_id: z.number().describe('WordPress page ID to inspect') },
+    async ({ site, page_id }) => {
+      try {
+        const siteKey = resolveSiteKey(config, site ?? '');
+        const client = createClient(config, siteKey);
+        const debug = await client.get(`/wp-json/mcp-bridge/v1/elementor/page/${page_id}/debug`);
+        return toolResponse(debug);
+      } catch (e) { return toolError(e); }
+    }
+  );
+
+  server.tool(
+    'widget_schemas',
+    'Get Elementor widget schemas \u2014 what settings each widget accepts. Pass widget name for detailed schema, omit for summary of all widgets.',
+    {
+      site: siteParam(),
+      widget: z.string().optional().describe('Specific widget type name (e.g. "heading", "image"). Omit for all widgets summary.'),
+    },
+    async ({ site, widget }) => {
+      try {
+        const siteKey = resolveSiteKey(config, site ?? '');
+        const client = createClient(config, siteKey);
+        const params: Record<string, unknown> = {};
+        if (widget) params.widget = widget;
+        const schemas = await client.get('/wp-json/mcp-bridge/v1/widget-schemas', params);
+        return toolResponse(schemas);
+      } catch (e) { return toolError(e); }
+    }
+  );
+
+  server.tool(
+    'stitch_debug',
+    'Translate HTML to Elementor with full debug trace \u2014 shows exactly how each HTML element was translated, what CSS was applied, and what decisions were made',
+    {
+      site: siteParam(),
+      html: z.string().describe('HTML string to translate'),
+      css: z.string().optional().describe('CSS string to apply during translation'),
+    },
+    async ({ site, html, css }) => {
+      try {
+        const result = await handleStitchTranslate(config, site ?? '', html, css);
+        // Return both the result and the trace from the report
+        return toolResponse({
+          elementor_data: result.elementor_data,
+          report: result.report,
+          element_count: result.elementor_data.length,
+          debug_summary: {
+            total: result.report.total_elements,
+            exact_match: result.report.compatible,
+            approximate: result.report.approximate,
+            html_fallback: result.report.fallback_html,
+            skipped: result.report.skipped,
+            pro_required: result.report.pro_required,
+            trace: (result.report as any).trace ?? [],
+          },
+        });
+      } catch (e) { return toolError(e); }
     }
   );
 
